@@ -573,7 +573,7 @@ static bool aiw_mes_parse_statements_until_end(struct buffer *mes, mes_statement
 		vector_push(struct mes_statement*, *statements, stmt);
 	} while (b != AIW_MES_STMT_END);
 	return true;
-error:
+error: {
 	struct mes_statement *stmt;
 	vector_foreach(stmt, *statements) {
 		mes_statement_free(stmt);
@@ -581,6 +581,7 @@ error:
 	vector_destroy(*statements);
 	vector_init(*statements);
 	return false;
+}
 }
 
 bool aiw_mes_parse_statements(uint8_t *data, size_t data_size, mes_statement_list *statements)
@@ -609,7 +610,7 @@ bool aiw_mes_parse_statements(uint8_t *data, size_t data_size, mes_statement_lis
 
 	tag_jump_targets(*statements);
 	return true;
-error:
+error: {
 	struct mes_statement *stmt;
 	vector_foreach(stmt, *statements) {
 		mes_statement_free(stmt);
@@ -617,6 +618,7 @@ error:
 	vector_destroy(*statements);
 	vector_init(*statements);
 	return false;
+}
 }
 
 void aiw_mes_statement_free(struct mes_statement *stmt)
