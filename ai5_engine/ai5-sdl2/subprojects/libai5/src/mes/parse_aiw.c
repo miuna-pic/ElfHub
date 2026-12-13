@@ -565,16 +565,16 @@ static void tag_jump_targets(mes_statement_list statements)
 static bool aiw_mes_parse_statements_until_end(struct buffer *mes, mes_statement_list *statements)
 {
 	uint8_t b;
-	struct mes_statement *stmt;
 	do {
 		b = buffer_peek_u8(mes);
-		stmt = aiw_mes_parse_statement(mes);
+		struct mes_statement *stmt = aiw_mes_parse_statement(mes);
 		if (!stmt)
 			goto error;
 		vector_push(struct mes_statement*, *statements, stmt);
 	} while (b != AIW_MES_STMT_END);
 	return true;
 error:
+	struct mes_statement *stmt;
 	vector_foreach(stmt, *statements) {
 		mes_statement_free(stmt);
 	}
@@ -600,9 +600,8 @@ bool aiw_mes_parse_statements(uint8_t *data, size_t data_size, mes_statement_lis
 	struct buffer mes;
 	buffer_init(&mes, data, data_size);
 
-	struct mes_statement *stmt;
 	while (!buffer_end(&mes)) {
-		stmt = aiw_mes_parse_statement(&mes);
+		struct mes_statement *stmt = aiw_mes_parse_statement(&mes);
 		if (!stmt)
 			goto error;
 		vector_push(struct mes_statement*, *statements, stmt);
@@ -611,6 +610,7 @@ bool aiw_mes_parse_statements(uint8_t *data, size_t data_size, mes_statement_lis
 	tag_jump_targets(*statements);
 	return true;
 error:
+	struct mes_statement *stmt;
 	vector_foreach(stmt, *statements) {
 		mes_statement_free(stmt);
 	}
