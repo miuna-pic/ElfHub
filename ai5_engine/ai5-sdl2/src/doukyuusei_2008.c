@@ -414,6 +414,18 @@ static struct dk4_scene dk4_scene;
 static SDL_Rect dk4_viewport;
 enum { DK4_SCENE_OVERLAY = 2 };
 
+static void dk4_hide_scene(void)
+{
+	dk4_viewport = (SDL_Rect){0};
+	gfx_overlay_disable(DK4_SCENE_OVERLAY);
+}
+
+static void dk4_unload_scene(void)
+{
+	dk4_scene_free(&dk4_scene);
+	dk4_hide_scene();
+}
+
 static void d2008_init(void)
 {
 	dk4_background_surface = 0;
@@ -476,11 +488,8 @@ static void d2008_init(void)
 
 static void d2008_fini(void)
 {
-	dk4_scene_free(&dk4_scene);
-	if (game && game->id == GAME_DRAGON_KNIGHT4) {
-		dk4_viewport = (SDL_Rect){0};
-		gfx_overlay_disable(DK4_SCENE_OVERLAY);
-	}
+	if (game && game->id == GAME_DRAGON_KNIGHT4)
+		dk4_unload_scene();
 	if (game && game->id == GAME_DATSUIJAN3) {
 		dj3_fini();
 	}
@@ -1552,6 +1561,8 @@ void d2008_reset_scene_state_for_jump(void)
 {
 	d2008_anim_halt_all();
 	vm_reset_transient_state_for_load();
+	if (game && game->id == GAME_DRAGON_KNIGHT4)
+		dk4_unload_scene();
 	/* Clear script-local subs/menus pointing into memory.file_data while preserving resident LIBLARY.LIB */
 	for (unsigned i = 0; i < D2008_MAX_SUBS; i++) {
 		if (d2008_subs[i].code == memory.file_data) {
@@ -4417,19 +4428,15 @@ static void dk4_util_scene(struct param_list *params)
 		const char *model = vm_string_param(params, 3);
 		if (!dk4_scene_load(&dk4_scene, map, model))
 			WARNING("DK4: could not load scene \"%s\" with model \"%s\"", map, model);
-		else {
-			dk4_viewport = (SDL_Rect){0};
-			gfx_overlay_disable(DK4_SCENE_OVERLAY);
-		}
+		else
+			dk4_hide_scene();
 		return;
 	}
 	if (!dk4_scene.mesh_count)
 		return;
 	switch (op) {
 	case 1:
-		dk4_scene_free(&dk4_scene);
-		dk4_viewport = (SDL_Rect){0};
-		gfx_overlay_disable(DK4_SCENE_OVERLAY);
+		dk4_unload_scene();
 		mem_set_var16(18, 0);
 		break;
 	case 3:
