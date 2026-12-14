@@ -51,10 +51,13 @@ _Static_assert(HEAP_SIZE == 3516);
 
 #define SCREEN_W 640
 #define SCREEN_H 480
+#define MESSAGE_OVERLAY 0
+#define MESSAGE_SURFACE 4
 
 static char beyond_prepared_voice[STRING_PARAM_SIZE] = {0};
 static bool beyond_have_prepared_voice = false;
 static unsigned beyond_overlay_surf[16] = {0};
+static SDL_Rect beyond_message_overlay;
 
 static void beyond_mem_restore(void)
 {
@@ -569,6 +572,13 @@ static void beyond_backlog(struct param_list *params)
 	}
 }
 
+static void beyond_blit_message(SDL_Rect region)
+{
+	SDL_Surface *overlay = gfx_get_overlay(MESSAGE_OVERLAY);
+	SDL_Rect dst = region;
+	SDL_BlitSurface(gfx_get_surface(MESSAGE_SURFACE), &region, overlay, &dst);
+}
+
 static void beyond_overlay(struct param_list *params)
 {
 	switch (vm_expr_param(params, 0)) {
@@ -588,6 +598,13 @@ static void beyond_overlay(struct param_list *params)
 			int y = (int)vm_expr_param(params, 3);
 			int w = (int)vm_expr_param(params, 4);
 			int h = (int)vm_expr_param(params, 5);
+			if (slot == MESSAGE_OVERLAY) {
+				beyond_message_overlay = (SDL_Rect){ x, y, w, h };
+				SDL_FillRect(gfx_get_overlay(MESSAGE_OVERLAY), NULL, 0);
+				beyond_blit_message(beyond_message_overlay);
+				gfx_overlay_enable(MESSAGE_OVERLAY);
+				break;
+			}
 			if (slot < GFX_NR_OVERLAYS && beyond_overlay_surf[slot] != 0
 					&& beyond_overlay_surf[slot] < GFX_NR_SURFACES) {
 				SDL_Surface *ov = gfx_get_overlay((int)slot);
@@ -603,6 +620,11 @@ static void beyond_overlay(struct param_list *params)
 	case 2:
 		if (params->nr_params >= 2) {
 			unsigned slot = vm_expr_param(params, 1);
+			if (slot == MESSAGE_OVERLAY) {
+				beyond_message_overlay = (SDL_Rect){0};
+				gfx_overlay_disable(MESSAGE_OVERLAY);
+				break;
+			}
 			if (slot < GFX_NR_OVERLAYS && beyond_overlay_surf[slot] != 0) {
 				SDL_Surface *ov = gfx_get_overlay((int)slot);
 				if (ov) {
@@ -649,7 +671,15 @@ static void beyond_util_scroll(struct param_list *params)
 
 static void beyond_util_refresh(struct param_list *params)
 {
-	(void)params;
+	if (params->nr_params >= 5 && !SDL_RectEmpty(&beyond_message_overlay)) {
+		SDL_Rect dirty = {
+			vm_expr_param(params, 1), vm_expr_param(params, 2),
+			vm_expr_param(params, 3), vm_expr_param(params, 4),
+		};
+		SDL_Rect region;
+		if (SDL_IntersectRect(&dirty, &beyond_message_overlay, &region))
+			beyond_blit_message(region);
+	}
 	gfx_screen_dirty();
 	gfx_update();
 }
@@ -773,6 +803,7 @@ static void beyond_fini(void)
 	beyond_have_prepared_voice = false;
 	memset(beyond_prepared_voice, 0, sizeof(beyond_prepared_voice));
 	memset(beyond_overlay_surf, 0, sizeof(beyond_overlay_surf));
+	beyond_message_overlay = (SDL_Rect){0};
 }
 
 static void beyond_get_ini_values(struct param_list *params)

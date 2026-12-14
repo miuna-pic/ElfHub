@@ -32,6 +32,7 @@
 #include "ai5/anim.h"
 #include "ai5/arc.h"
 #include "ai5/cg.h"
+#include "ai5/lzss.h"
 #include "ai5/mes.h"
 
 #include "ai5.h"
@@ -242,6 +243,11 @@ static struct {
 static char dj3_staged_voice[2][64];
 static bool dj3_voice_pending[2];
 static uint32_t cai5_name_buf_off = 0;
+static SDL_Rect senkitan_message_rect;
+static const SDL_Rect senkitan_choice_rect = { 0, 312, 640, 164 };
+enum { SENKITAN_CHOICE_OVERLAY = 2 };
+static SDL_Rect kakyuusei2_message_rect;
+static void kakyuusei2_map_fini(void);
 
 /* Forward declarations */
 static void d2008_meswnd_refresh_overlay(void);
@@ -400,6 +406,8 @@ static void d2008_mem_init(void)
 
 static void d2008_init(void)
 {
+	senkitan_message_rect = (SDL_Rect){0};
+	kakyuusei2_message_rect = (SDL_Rect){0};
 	memset(d2008_args, 0, sizeof(d2008_args));
 	memset(d2008_subs, 0, sizeof(d2008_subs));
 	memset(d2008_menu_groups, 0, sizeof(d2008_menu_groups));
@@ -447,6 +455,8 @@ static void d2008_init(void)
 
 static void d2008_fini(void)
 {
+	if (game->id == GAME_KAKYUUSEI2)
+		kakyuusei2_map_fini();
 	if (game && game->id == GAME_DATSUIJAN3) {
 		dj3_fini();
 	}
@@ -729,6 +739,13 @@ static void d2008_stmt_menuexec(void)
 		d2008_active_menu.count = 0;
 	}
 	mem_set_sysvar16(mes_sysvar16_nr_menu_entries, (uint16_t)d2008_active_menu.count);
+	if (game->id == GAME_RAIMUIRO_SENKITAN || game->id == GAME_RAIMUIRO_RYUUKITAN_X) {
+		uint8_t *table = memory_raw + D2008_MAPDATA_RAW_OFF;
+		for (unsigned i = 0; i < d2008_active_menu.count; i++) {
+			const struct d2008_menu_item *item = &d2008_active_menu.items[i];
+			le_put32(table, i * 4, (uint32_t)(item->code - memory_raw) + item->ptr);
+		}
+	}
 
 	// Clear MENU_RETURN before calling init proc 8
 	mem_set_sysvar16(mes_sysvar16_flags,
@@ -2215,6 +2232,23 @@ static void d2008_sys_graphics(struct param_list *params)
 		}
 		break;
 	}
+	case 13: { // clear alpha without changing RGB
+		if (game->id != GAME_KAKYUUSEI2 && game->id != GAME_RAIMUIRO_RYUUKITAN_X) {
+			WARNING("d2008 SYS[11](%u) not implemented", op);
+			break;
+		}
+		int x1 = (int)vm_expr_param(params, 1);
+		int y1 = (int)vm_expr_param(params, 2);
+		int x2 = (int)vm_expr_param(params, 3);
+		int y2 = (int)vm_expr_param(params, 4);
+		unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
+		gfx_alpha_fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, 0);
+		if (dst == 1 && d2008_meswnd.mes_visible) {
+			d2008_meswnd.mes_dirty = true;
+			d2008_meswnd.overlay_dirty = true;
+		}
+		break;
+	}
 	default:
 		WARNING("d2008 SYS[11](%u) not implemented", op);
 		break;
@@ -2266,6 +2300,16 @@ static void d2008_sys_farcall(struct param_list *params)
 	struct vm_pointer saved_ip = vm.ip;
 	vm.ip.code = memory_raw + addr;
 	vm.ip.ptr = 0;
+	if (game->id == GAME_RAIMUIRO_SENKITAN || game->id == GAME_RAIMUIRO_RYUUKITAN_X) {
+		for (unsigned i = 0; i < d2008_active_menu.count; i++) {
+			const struct d2008_menu_item *item = &d2008_active_menu.items[i];
+			if (addr == (uint32_t)(item->code - memory_raw) + item->ptr) {
+				vm.ip.code = item->code;
+				vm.ip.ptr = item->ptr;
+				break;
+			}
+		}
+	}
 	game->vm.exec();
 	vm.ip = saved_ip;
 }
@@ -2300,10 +2344,10 @@ static void d2008_sys_get_cursor_seg(struct param_list *params)
 static void d2008_sys_menu_get_no(struct param_list *params)
 {
 	uint32_t idx = vm_expr_param(params, 0);
-	if (idx < d2008_active_menu.count)
-		mem_set_var16(18, (uint16_t)d2008_active_menu.items[idx].param0);
-	else
-		mem_set_var16(18, 0xffff);
+	uint16_t no = idx < d2008_active_menu.count ?
+		(uint16_t)d2008_active_menu.items[idx].param0 : 0xffff;
+	mem_set_sysvar16(mes_sysvar16_menu_no, no);
+	mem_set_var16(18, no);
 }
 
 static bool d2008_input_state(uint32_t idx)
@@ -2555,12 +2599,103 @@ static void cai5_sys_display_number(struct param_list *params)
 	d2008_draw_text_common(_sys_number_to_string(val, digits, false));
 }
 
+static void senkitan_refresh_choice(SDL_Rect rect)
+{
+	if (!SDL_IntersectRect(&senkitan_choice_rect, &rect, &rect))
+		return;
+	SDL_Surface *overlay = gfx_get_overlay(SENKITAN_CHOICE_OVERLAY);
+	gfx_alpha_blit_to_rgba32(rect.x, rect.y, rect.w, rect.h, 7, rect.x, rect.y,
+			overlay, true);
+	SDL_Rect rows = { 68, 362, 504, 3 * 28 };
+	if (SDL_IntersectRect(&rows, &rect, &rows)) {
+		gfx_alpha_blit_to_rgba32(rows.x, rows.y - 362 + 84, rows.w, rows.h,
+				7, rows.x, rows.y, overlay, false);
+		gfx_alpha_blit_to_rgba32(rows.x, rows.y - 362, rows.w, rows.h,
+				7, rows.x, rows.y, overlay, false);
+	}
+	gfx_screen_dirty();
+}
+
 static void cai5_sys_msgbox(struct param_list *params)
 {
 	/* Shared Cai5* SYS[21]: overlay / message-window rect setup & show/hide */
 	if (game && game->id == GAME_DATSUIJAN3) {
 		dj3_sys_msgbox(params);
 		return;
+	}
+	if (game->id == GAME_RAIMUIRO_SENKITAN && params->nr_params >= 2
+			&& vm_expr_param(params, 1) == 1) {
+		switch (vm_expr_param(params, 0)) {
+		case 1:
+			gfx_overlay_enable(SENKITAN_CHOICE_OVERLAY);
+			break;
+		case 2:
+			gfx_overlay_disable(SENKITAN_CHOICE_OVERLAY);
+			break;
+		case 3:
+			if (params->nr_params >= 6)
+				senkitan_refresh_choice((SDL_Rect){
+					vm_expr_param(params, 2), vm_expr_param(params, 3),
+					vm_expr_param(params, 4), vm_expr_param(params, 5)
+				});
+			break;
+		}
+		return;
+	}
+	if (game->id == GAME_KAKYUUSEI2 && params->nr_params >= 2
+			&& vm_expr_param(params, 1) == 0) {
+		switch (vm_expr_param(params, 0)) {
+		case 0:
+			if (params->nr_params >= 6) {
+				int x = vm_expr_param(params, 2);
+				int y = vm_expr_param(params, 3);
+				kakyuusei2_message_rect = (SDL_Rect){ x, y,
+					(int)vm_expr_param(params, 4) - x,
+					(int)vm_expr_param(params, 5) - y };
+			}
+			break;
+		case 1:
+			gfx_overlay_enable(0);
+			break;
+		case 2:
+			gfx_overlay_disable(0);
+			break;
+		}
+		return;
+	}
+	if (game->id == GAME_RAIMUIRO_SENKITAN && params->nr_params >= 2
+			&& vm_expr_param(params, 1) == 0) {
+		switch (vm_expr_param(params, 0)) {
+		case 0:
+			if (params->nr_params >= 6)
+				senkitan_message_rect = (SDL_Rect){
+					vm_expr_param(params, 2), vm_expr_param(params, 3),
+					vm_expr_param(params, 4), vm_expr_param(params, 5)
+				};
+			break;
+		case 1:
+			gfx_overlay_enable(0);
+			break;
+		case 2:
+			gfx_overlay_disable(0);
+			break;
+		case 3: {
+			if (params->nr_params < 6)
+				break;
+			SDL_Rect r = {
+				vm_expr_param(params, 2), vm_expr_param(params, 3),
+				vm_expr_param(params, 4), vm_expr_param(params, 5)
+			};
+			if (!SDL_IntersectRect(&senkitan_message_rect, &r, &r))
+				break;
+			SDL_Surface *overlay = gfx_get_overlay(0);
+			SDL_FillRect(overlay, &r, 0);
+			gfx_alpha_blit_to_rgba32(r.x, r.y - senkitan_message_rect.y,
+				r.w, r.h, 9, r.x, r.y, overlay, true);
+			gfx_screen_dirty();
+			break;
+		}
+		}
 	}
 	(void)params;
 }
@@ -2631,6 +2766,512 @@ static void cai5_sys_noop(struct param_list *params)
 	(void)params;
 	mem_set_var16(18, 0);
 	mem_set_var32(18, 0);
+}
+
+enum { K2_TILE = 16, K2_NO_LOCATION = 0xffff };
+
+struct k2_sprite {
+	int x, y, w, h;
+	unsigned state, direction, frame, bank;
+};
+
+static struct {
+	int cols, rows, view_cols, view_rows, x, y;
+	uint8_t *collision, *pixels, *foreground, *pal;
+	struct archive_data *ccd, *eve;
+	struct {
+		int w, h, frames;
+		uint8_t *pal, *pixels, *alpha;
+		unsigned palettes[3];
+	} chips[4];
+	struct k2_sprite sprites[256];
+	unsigned nr_sprites, location_mode;
+	unsigned palette;
+	uint16_t previous_location;
+	bool path_active, laid_out, location_enabled;
+	int path_x, path_y;
+	unsigned path_sprite;
+	struct cg *viewport;
+} k2_map;
+
+static void k2_map_clear(void)
+{
+	free(k2_map.collision);
+	free(k2_map.pixels);
+	free(k2_map.foreground);
+	free(k2_map.pal);
+	k2_map.collision = k2_map.pixels = k2_map.foreground = k2_map.pal = NULL;
+	k2_map.nr_sprites = 0;
+	k2_map.laid_out = k2_map.path_active = false;
+	k2_map.location_enabled = false;
+	if (k2_map.ccd)
+		archive_data_release(k2_map.ccd);
+	if (k2_map.eve)
+		archive_data_release(k2_map.eve);
+	k2_map.ccd = k2_map.eve = NULL;
+}
+
+static void k2_free_chip(unsigned slot)
+{
+	free(k2_map.chips[slot].pal);
+	free(k2_map.chips[slot].pixels);
+	free(k2_map.chips[slot].alpha);
+	memset(&k2_map.chips[slot], 0, sizeof(k2_map.chips[slot]));
+}
+
+static void kakyuusei2_map_fini(void)
+{
+	k2_map_clear();
+	for (unsigned i = 0; i < ARRAY_SIZE(k2_map.chips); i++)
+		k2_free_chip(i);
+	if (k2_map.viewport)
+		cg_free(k2_map.viewport);
+	memset(&k2_map, 0, sizeof(k2_map));
+}
+
+static uint8_t *k2_unpack(struct archive_data *file, size_t *pos, unsigned packed,
+		size_t expected)
+{
+	if (!packed || packed > file->size - *pos)
+		return NULL;
+	size_t size = expected;
+	uint8_t *data = lzss_decompress_with_limit(file->data + *pos, packed, &size);
+	*pos += packed;
+	if (size != expected) {
+		free(data);
+		return NULL;
+	}
+	return data;
+}
+
+static void k2_load_mpx(const char *name)
+{
+	k2_map_clear();
+	struct archive_data *file = asset_data_load(name);
+	if (!file)
+		goto invalid;
+	if (file->size < 24)
+		goto invalid;
+	const uint8_t *data = file->data;
+	int w = le_get16(data, 0), h = le_get16(data, 2);
+	int vw = le_get16(data, 4), vh = le_get16(data, 6);
+	if (!vw || !vh || vw > w || vh > h || w > 255 || h > 255)
+		goto invalid;
+	size_t pos = 24;
+	size_t cells = (size_t)w * h;
+	k2_map.pal = k2_unpack(file, &pos, le_get32(data, 8), 3 * 1024);
+	k2_map.collision = k2_unpack(file, &pos, le_get32(data, 12), cells);
+	k2_map.pixels = k2_unpack(file, &pos, le_get32(data, 16), cells * K2_TILE * K2_TILE);
+	k2_map.foreground = k2_unpack(file, &pos, le_get32(data, 20), cells * K2_TILE * K2_TILE);
+	if (!k2_map.pal || !k2_map.collision || !k2_map.pixels || !k2_map.foreground)
+		goto invalid;
+	k2_map.cols = w;
+	k2_map.rows = h;
+	k2_map.view_cols = vw;
+	k2_map.view_rows = vh;
+	k2_map.x = k2_map.y = 0;
+	archive_data_release(file);
+	return;
+invalid:
+	if (file)
+		archive_data_release(file);
+	k2_map_clear();
+	WARNING("Invalid Kakyuusei 2 MPX: %s", name);
+}
+
+static void k2_load_chr(const char *name, unsigned slot)
+{
+	if (slot >= ARRAY_SIZE(k2_map.chips))
+		return;
+	struct archive_data *file = asset_data_load(name);
+	if (!file)
+		goto invalid;
+	if (file->size < 18)
+		goto invalid;
+	const uint8_t *data = file->data;
+	int w = le_get16(data, 0), h = le_get16(data, 2), frames = le_get16(data, 4);
+	if (!w || !h || !frames || w > 256 || h > 256 || frames > 16)
+		goto invalid;
+	size_t pos = 18, pixels = (size_t)w * h * frames * 4;
+	k2_free_chip(slot);
+	for (unsigned i = 0; i < 3; i++)
+		k2_map.chips[slot].palettes[i] = i;
+	k2_map.chips[slot].pal = k2_unpack(file, &pos, le_get32(data, 6), 3 * 1024);
+	k2_map.chips[slot].pixels = k2_unpack(file, &pos, le_get32(data, 10), pixels);
+	k2_map.chips[slot].alpha = k2_unpack(file, &pos, le_get32(data, 14), pixels);
+	if (!k2_map.chips[slot].pal || !k2_map.chips[slot].pixels || !k2_map.chips[slot].alpha)
+		goto invalid;
+	k2_map.chips[slot].w = w;
+	k2_map.chips[slot].h = h;
+	k2_map.chips[slot].frames = frames;
+	archive_data_release(file);
+	return;
+invalid:
+	if (file)
+		archive_data_release(file);
+	k2_free_chip(slot);
+	WARNING("Invalid Kakyuusei 2 CHR: %s", name);
+}
+
+static void k2_load_records(struct archive_data **slot, const char *name)
+{
+	if (*slot)
+		archive_data_release(*slot);
+	*slot = asset_data_load(name);
+	if (!*slot)
+		WARNING("Missing Kakyuusei 2 map data: %s", name);
+}
+
+static void k2_place_sprites(void)
+{
+	const struct archive_data *ccd = k2_map.ccd;
+	if (!ccd || ccd->size < 8)
+		return;
+	unsigned pos = le_get16(ccd->data, 0);
+	k2_map.nr_sprites = 0;
+	for (; pos + 14 <= ccd->size && ccd->data[pos] != 0xff &&
+			k2_map.nr_sprites < ARRAY_SIZE(k2_map.sprites); pos += 14) {
+		const uint8_t *p = ccd->data + pos;
+		k2_map.sprites[k2_map.nr_sprites++] = (struct k2_sprite){
+			.x = le_get16(p, 4), .y = le_get16(p, 6), .w = p[2], .h = p[3],
+			.state = p[0], .direction = (p[8] >> 4) & 3, .frame = p[8] & 15, .bank = p[1],
+		};
+	}
+}
+
+static void k2_place_sprite(unsigned entrance, unsigned index, unsigned direction)
+{
+	const struct archive_data *ccd = k2_map.ccd;
+	if (!ccd || ccd->size < 8 || index >= k2_map.nr_sprites)
+		return;
+	unsigned pos = le_get16(ccd->data, 4);
+	if (pos <= ccd->size && entrance < (ccd->size - pos) / 4) {
+		const uint8_t *p = ccd->data + pos + entrance * 4;
+		k2_map.x = p[0];
+		k2_map.y = p[1];
+		k2_map.sprites[index].x = p[2];
+		k2_map.sprites[index].y = p[3];
+		k2_map.sprites[index].direction = direction & 3;
+	}
+}
+
+static void k2_camera_follow(struct k2_sprite *sp)
+{
+	if (!(sp->state & MAP_SP_CAMERA))
+		return;
+	k2_map.x = max(0, min(sp->x - k2_map.view_cols / 2, k2_map.cols - k2_map.view_cols));
+	k2_map.y = max(0, min(sp->y - k2_map.view_rows / 2, k2_map.rows - k2_map.view_rows));
+}
+
+static void k2_draw(unsigned surface)
+{
+	if (!k2_map.pixels || !k2_map.laid_out)
+		return;
+	int w = k2_map.view_cols * K2_TILE, h = k2_map.view_rows * K2_TILE;
+	int stride = k2_map.cols * K2_TILE;
+	if (!k2_map.viewport || k2_map.viewport->metrics.w != (unsigned)w ||
+			k2_map.viewport->metrics.h != (unsigned)h) {
+		if (k2_map.viewport)
+			cg_free(k2_map.viewport);
+		k2_map.viewport = cg_alloc_direct(w, h);
+	}
+	unsigned left = k2_map.x * K2_TILE, top = k2_map.y * K2_TILE;
+	uint8_t *dst = k2_map.viewport->pixels;
+	for (int y = 0; y < h; y++) {
+		const uint8_t *src = k2_map.pixels +
+			(size_t)(k2_map.rows * K2_TILE - top - 1 - y) * stride + left;
+		for (int x = 0; x < w; x++, dst += 4) {
+			const uint8_t *color = k2_map.pal + k2_map.palette * 1024 + 4 * src[x];
+			dst[0] = color[2];
+			dst[1] = color[1];
+			dst[2] = color[0];
+			dst[3] = 255;
+		}
+	}
+	for (unsigned i = 0; i < k2_map.nr_sprites; i++) {
+		const struct k2_sprite *sp = &k2_map.sprites[i];
+		if (!(sp->state & 1) || sp->bank >= ARRAY_SIZE(k2_map.chips))
+			continue;
+		const typeof(k2_map.chips[0]) *chip = &k2_map.chips[sp->bank];
+		if (!chip->pixels)
+			continue;
+		int bx = (sp->x - k2_map.x) * K2_TILE;
+		int by = (sp->y - k2_map.y) * K2_TILE;
+		unsigned sx = (sp->frame % chip->frames) * chip->w;
+		unsigned sy = (sp->direction % 4) * chip->h;
+		unsigned pitch = chip->w * chip->frames;
+		for (int y = max(0, -by); y < min(chip->h, h - by); y++) {
+			for (int x = max(0, -bx); x < min(chip->w, w - bx); x++) {
+				size_t src = (size_t)(chip->h * 4 - 1 - sy - y) * pitch + sx + x;
+				size_t bg = (size_t)(k2_map.rows * K2_TILE - 1 - top - by - y)
+					* stride + left + bx + x;
+				unsigned alpha = chip->alpha[src];
+				if (!alpha || k2_map.foreground[bg] == 255)
+					continue;
+				const uint8_t *color = chip->pal + chip->palettes[k2_map.palette] * 1024
+					+ 4 * chip->pixels[src];
+				dst = k2_map.viewport->pixels + ((size_t)(by + y) * w + bx + x) * 4;
+				for (unsigned c = 0; c < 3; c++)
+					dst[c] = (color[2 - c] * alpha + dst[c] * (255 - alpha)) / 255;
+			}
+		}
+	}
+	gfx_draw_cg_at(surface, k2_map.viewport, 0, 0);
+}
+
+static const uint8_t *k2_find_location(unsigned id, const struct k2_sprite *sp)
+{
+	const struct archive_data *eve = k2_map.eve;
+	if (!eve)
+		return NULL;
+	for (unsigned p = 0; p + 12 <= eve->size; p += 12) {
+		const uint8_t *e = eve->data + p;
+		if (le_get16(e, 0) == K2_NO_LOCATION)
+			break;
+		if (sp) {
+			if (sp->w && sp->h
+					&& sp->x <= le_get16(e, 6) && sp->x + sp->w > le_get16(e, 2)
+					&& sp->y + sp->h - 2 <= le_get16(e, 8)
+					&& sp->y + sp->h - 1 >= le_get16(e, 4)
+					&& (e[10] & (1u << sp->direction)))
+				return e;
+		} else if (le_get16(e, 0) == id) {
+			return e;
+		}
+	}
+	return NULL;
+}
+
+static bool k2_walkable(const struct k2_sprite *sp, int x, int y)
+{
+	int feet = y + sp->h - 1;
+	if (!k2_map.collision || !sp->w || !sp->h || x < 0 || y < 0 ||
+			x > k2_map.cols - sp->w || feet >= k2_map.rows)
+		return false;
+	if (sp->state & MAP_SP_COLLIDES) {
+		for (int col = x; col < x + sp->w; col++) {
+			if (k2_map.collision[feet * k2_map.cols + col] & 15)
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool k2_move(struct k2_sprite *sp, int dx, int dy)
+{
+	if (!dx && !dy)
+		return false;
+	sp->direction = dx < 0 ? MAP_LEFT : dx > 0 ? MAP_RIGHT : dy < 0 ? MAP_UP : MAP_DOWN;
+	if (!k2_walkable(sp, sp->x + dx, sp->y + dy))
+		return false;
+	sp->x += dx;
+	sp->y += dy;
+	sp->frame = (sp->frame + 1) % 4;
+	k2_camera_follow(sp);
+	return true;
+}
+
+static void k2_path_step(void)
+{
+	if (!k2_map.path_active)
+		return;
+	struct k2_sprite *sp = &k2_map.sprites[k2_map.path_sprite];
+	int dx = (k2_map.path_x > sp->x) - (k2_map.path_x < sp->x);
+	int dy = (k2_map.path_y > sp->y) - (k2_map.path_y < sp->y);
+	int x = sp->x, y = sp->y;
+	k2_move(sp, dx, 0);
+	if (sp->x == x)
+		k2_move(sp, 0, dy);
+	k2_map.path_active = sp->x != x || sp->y != y;
+}
+
+static struct k2_sprite *k2_player(void)
+{
+	for (unsigned i = 0; i < k2_map.nr_sprites; i++) {
+		if (k2_map.sprites[i].state & MAP_SP_PLAYER)
+			return &k2_map.sprites[i];
+	}
+	return NULL;
+}
+
+static uint16_t k2_location_result(void)
+{
+	const struct k2_sprite *sp = k2_player();
+	if (!k2_map.location_enabled || !sp)
+		return K2_NO_LOCATION;
+	const uint8_t *e = k2_find_location(0, sp);
+	uint16_t loc = e ? le_get16(e, 0) : K2_NO_LOCATION;
+	if (k2_map.location_mode == MAP_LOCATION_MODE_ONESHOT)
+		k2_map.location_enabled = false;
+	if (k2_map.location_mode == MAP_LOCATION_MODE_NO_REPEAT && loc == k2_map.previous_location)
+		return K2_NO_LOCATION;
+	k2_map.previous_location = loc;
+	return loc;
+}
+
+static uint16_t k2_step_player(void)
+{
+	if (!k2_map.laid_out)
+		return K2_NO_LOCATION;
+	bool path_active = k2_map.path_active;
+	k2_path_step();
+	struct k2_sprite *sp = k2_player();
+	if (path_active || !sp)
+		return K2_NO_LOCATION;
+	vm_peek();
+	int dx = input_down(INPUT_RIGHT) - input_down(INPUT_LEFT);
+	int dy = input_down(INPUT_DOWN) - input_down(INPUT_UP);
+	if (!dx && !dy && input_down(INPUT_ACTIVATE)) {
+		unsigned x, y;
+		cursor_get_pos(&x, &y);
+		int tx = (int)(x / K2_TILE) + k2_map.x;
+		int ty = (int)(y / K2_TILE) + k2_map.y;
+		dx = (tx >= sp->x + sp->w) - (tx < sp->x);
+		dy = (ty >= sp->y + sp->h) - (ty < sp->y + 1);
+	}
+	if (dx || dy) {
+		bool moved_x = k2_move(sp, dx, 0);
+		bool moved_y = k2_move(sp, 0, dy);
+		if (moved_x || moved_y) {
+			if (k2_map.location_mode == MAP_LOCATION_MODE_ONESHOT)
+				k2_map.location_enabled = true;
+			return K2_NO_LOCATION;
+		}
+		return 0;
+	}
+	return input_down(INPUT_CANCEL) ? 0xfffe : K2_NO_LOCATION;
+}
+
+static uint16_t k2_interact(void)
+{
+	uint16_t result = k2_step_player();
+	k2_draw(0);
+	gfx_update();
+	vm_delay(25);
+	return result;
+}
+
+static void cai5_sys_map(struct param_list *params)
+{
+	if (game->id != GAME_KAKYUUSEI2) {
+		cai5_sys_noop(params);
+		return;
+	}
+	unsigned op = vm_expr_param(params, 0);
+	unsigned a = params->nr_params > 1 && params->params[1].type == MES_PARAM_EXPRESSION ?
+		vm_expr_param(params, 1) : 0;
+	struct k2_sprite *sp = a < k2_map.nr_sprites ? &k2_map.sprites[a] : NULL;
+	switch (op) {
+	case 0:
+		k2_load_mpx(vm_string_param(params, 1));
+		break;
+	case 1:
+		k2_load_records(&k2_map.ccd, vm_string_param(params, 1));
+		k2_place_sprites();
+		break;
+	case 2:
+		k2_load_records(&k2_map.eve, vm_string_param(params, 1));
+		break;
+	case 3:
+		k2_place_sprite(a, vm_expr_param(params, 2), vm_expr_param(params, 3));
+		k2_map.laid_out = k2_map.pixels != NULL;
+		k2_map.x = max(0, min(k2_map.x, k2_map.cols - k2_map.view_cols));
+		k2_map.y = max(0, min(k2_map.y, k2_map.rows - k2_map.view_rows));
+		break;
+	case 4:
+		if (a < 3)
+			k2_map.palette = a;
+		break;
+	case 5:
+		k2_load_chr(vm_string_param(params, 1), vm_expr_param(params, 2));
+		break;
+	case 6: {
+		unsigned slot = vm_expr_param(params, 2);
+		if (slot < ARRAY_SIZE(k2_map.chips) && a < 3)
+			k2_map.chips[slot].palettes[a] = a;
+		break;
+	}
+	case 7:
+		if (sp)
+			sp->state = vm_expr_param(params, 2);
+		break;
+	case 8:
+		if (sp)
+			sp->frame = 0;
+		break;
+	case 9:
+		if (sp)
+			sp->direction = vm_expr_param(params, 2) & 3;
+		break;
+	case 10:
+		if (sp)
+			sp->frame = vm_expr_param(params, 2) & 15;
+		break;
+	case 11:
+		k2_map.location_mode = a;
+		k2_map.location_enabled = a != MAP_LOCATION_DISABLED;
+		k2_map.previous_location = K2_NO_LOCATION;
+		break;
+	case 12:
+		mem_set_var16(18, k2_location_result());
+		break;
+	case 13: {
+		const uint8_t *e = k2_find_location(a, NULL);
+		mem_set_var16(23, e ? le_get16(e, 2) : K2_NO_LOCATION);
+		mem_set_var16(24, e ? le_get16(e, 4) : K2_NO_LOCATION);
+		break;
+	}
+	case 14:
+		k2_draw(mem_get_sysvar16(mes_sysvar16_flags) & 0x8000 ? cai5_staging_surf() : 0);
+		break;
+	case 15:
+		mem_set_var16(18, k2_interact());
+		break;
+	case 16:
+		mem_set_var16(18, k2_step_player());
+		break;
+	case 23:
+		if (sp)
+			sp->direction = vm_expr_param(params, 2) & 3;
+		break;
+	case 24:
+		if (sp && k2_map.laid_out) {
+			k2_map.path_sprite = a;
+			k2_map.path_x = vm_expr_param(params, 2);
+			k2_map.path_y = vm_expr_param(params, 3);
+			k2_map.path_active = true;
+		}
+		break;
+	case 25:
+		mem_set_var16(18, k2_map.path_active ? 0xff00 : 0);
+		if (k2_map.path_active) {
+			vm_peek();
+			vm_delay(25);
+		}
+		break;
+	case 26:
+		k2_map.path_active = false;
+		break;
+	case 27:
+		if (k2_map.nr_sprites) {
+			mem_set_var16(23, k2_map.sprites[0].x);
+			mem_set_var16(24, k2_map.sprites[0].y);
+		}
+		break;
+	case 28:
+		break;
+	case 29:
+		k2_map.path_active = false;
+		break;
+	case 30:
+		mem_set_var16(18, k2_interact());
+		break;
+	case 31:
+		break;
+	default:
+		WARNING("Kakyuusei 2 SYS[30](%u) not implemented", op);
+		break;
+	}
 }
 
 static void cai5_sys_28(struct param_list *params)
@@ -4123,6 +4764,175 @@ static void d2008_util_noop(struct param_list *params)
 	(void)params;
 }
 
+enum {
+	RYUUKITAN_MENU_OVERLAY = 2,
+	RYUUKITAN_CAPTION_OVERLAY = 3,
+	RYUUKITAN_MESSAGE_SURFACE = 9,
+	RYUUKITAN_MESSAGE_Y = 368,
+	RYUUKITAN_MESSAGE_W = 640,
+	RYUUKITAN_MESSAGE_H = 108,
+	RYUUKITAN_MENU_X = 224,
+	RYUUKITAN_MENU_Y = 272,
+	RYUUKITAN_MENU_W = 192,
+	RYUUKITAN_MENU_H = 40,
+};
+
+static bool ryuukitan_extra_menu;
+
+static unsigned ryuukitan_menu_rows(unsigned rows[5])
+{
+	unsigned count = 0;
+	if (!ryuukitan_extra_menu) {
+		rows[count++] = 0;
+		if (mem_get_var4(4119) != 1)
+			rows[count++] = 1;
+		rows[count++] = 2;
+		if (mem_get_var4(4120) != 1)
+			rows[count++] = 3;
+		rows[count++] = 4;
+	} else {
+		static const unsigned unlock_flags[] = { 5000, 19026, 6069, 3101 };
+		for (unsigned i = 0; i < ARRAY_SIZE(unlock_flags); i++) {
+			if (mem_get_var4(unlock_flags[i]) == 1)
+				rows[count++] = i + 5;
+		}
+		rows[count++] = 9;
+	}
+	return count;
+}
+
+static void ryuukitan_menu_draw(const unsigned *rows, unsigned count, unsigned selected)
+{
+	SDL_Surface *surface = gfx_get_overlay(RYUUKITAN_MENU_OVERLAY);
+	if (!surface)
+		return;
+	SDL_FillRect(surface, NULL, 0);
+	for (unsigned i = 0; i < count; i++)
+		gfx_alpha_blit_to_rgba32(i == selected ? RYUUKITAN_MENU_W : 0,
+				rows[i] * RYUUKITAN_MENU_H, RYUUKITAN_MENU_W, RYUUKITAN_MENU_H,
+				1, RYUUKITAN_MENU_X, RYUUKITAN_MENU_Y + i * RYUUKITAN_MENU_H,
+				surface, true);
+	gfx_overlay_enable(RYUUKITAN_MENU_OVERLAY);
+}
+
+static void ryuukitan_util_title_menu(struct param_list *params)
+{
+	unsigned mode = vm_expr_param(params, 1);
+	switch (mode) {
+	case 0:
+		ryuukitan_extra_menu = false;
+		break;
+	case 1: {
+		unsigned rows[5];
+		unsigned count = ryuukitan_menu_rows(rows);
+		unsigned pointer_x, pointer_y;
+		cursor_get_pos(&pointer_x, &pointer_y);
+		unsigned selected = d2008_a6_lookup(pointer_x, pointer_y, mem_get_sysvar32(3));
+		bool activate = input_down(INPUT_ACTIVATE);
+		bool cancel = input_down(INPUT_CANCEL);
+		bool up = input_down(INPUT_UP);
+		bool down = input_down(INPUT_DOWN);
+		uint16_t result = 10;
+		cursor_show();
+		ryuukitan_menu_draw(rows, count, selected);
+		while (!vm_restart_requested()) {
+			vm_peek();
+			unsigned x, y;
+			cursor_get_pos(&x, &y);
+			unsigned hit = selected;
+			if (x != pointer_x || y != pointer_y) {
+				hit = d2008_a6_lookup(x, y, mem_get_sysvar32(3));
+				pointer_x = x;
+				pointer_y = y;
+			}
+			bool next_up = input_down(INPUT_UP);
+			bool next_down = input_down(INPUT_DOWN);
+			if ((next_up && !up) || (next_down && !down)) {
+				if (next_up)
+					hit = hit >= count ? 0 : (hit + count - 1) % count;
+				else
+					hit = hit >= count ? 0 : (hit + 1) % count;
+				cursor_set_pos(RYUUKITAN_MENU_X + RYUUKITAN_MENU_W / 2,
+						RYUUKITAN_MENU_Y + hit * RYUUKITAN_MENU_H + RYUUKITAN_MENU_H / 2);
+			}
+			up = next_up;
+			down = next_down;
+			if (hit >= count)
+				hit = UINT16_MAX;
+			if (hit != selected) {
+				selected = hit;
+				ryuukitan_menu_draw(rows, count, selected);
+			}
+			bool pressed = input_down(INPUT_ACTIVATE);
+			bool cancelled = input_down(INPUT_CANCEL);
+			if (pressed && !activate && selected < count) {
+				result = rows[selected] + 1;
+				break;
+			}
+			if (cancelled && !cancel)
+				break;
+			activate = pressed;
+			cancel = cancelled;
+			vm_delay(16);
+		}
+		mem_set_var16(18, result);
+		break;
+	}
+	case 2:
+		ryuukitan_extra_menu = vm_expr_param(params, 2) != 0;
+		// fall through
+	case 3: {
+		unsigned rows[5];
+		unsigned count = ryuukitan_menu_rows(rows);
+		ryuukitan_menu_draw(rows, count, UINT16_MAX);
+		break;
+	}
+	case 4:
+		gfx_overlay_disable(RYUUKITAN_MENU_OVERLAY);
+		break;
+	}
+}
+
+static void ryuukitan_util_caption(struct param_list *params)
+{
+	unsigned mode = vm_expr_param(params, 1);
+	if (mode == 1 || mode == 2) {
+		SDL_Surface *overlay = gfx_get_overlay(RYUUKITAN_CAPTION_OVERLAY);
+		if (overlay)
+			SDL_FillRect(overlay, NULL, 0);
+		gfx_overlay_disable(RYUUKITAN_CAPTION_OVERLAY);
+	} else if (mode == 0 && params->nr_params >= 9) {
+		int x = vm_expr_param(params, 2);
+		int y = vm_expr_param(params, 3);
+		int w = vm_expr_param(params, 4);
+		int h = vm_expr_param(params, 5);
+		SDL_Surface *overlay = gfx_get_overlay(RYUUKITAN_CAPTION_OVERLAY);
+		if (!overlay)
+			return;
+		gfx_alpha_blit_to_rgba32(x, y, w, h, 2, x, y, overlay, true);
+		gfx_overlay_enable(RYUUKITAN_CAPTION_OVERLAY);
+	}
+}
+
+static void ryuukitan_show_message(void)
+{
+	SDL_Surface *overlay = gfx_get_overlay(0);
+	SDL_Rect rect = { 0, RYUUKITAN_MESSAGE_Y, RYUUKITAN_MESSAGE_W, RYUUKITAN_MESSAGE_H };
+	SDL_FillRect(overlay, &rect, 0);
+	gfx_alpha_blit_to_rgba32(0, 0, rect.w, rect.h, RYUUKITAN_MESSAGE_SURFACE,
+			rect.x, rect.y, overlay, true);
+	gfx_overlay_enable(0);
+}
+
+static void kakyuusei2_present_message(void)
+{
+	SDL_Rect r = kakyuusei2_message_rect;
+	SDL_Surface *overlay = gfx_get_overlay(0);
+	int page_y = mem_get_var4(4104) == 1 ? r.h : 0;
+	gfx_alpha_blit_to_rgba32(0, page_y, r.w, r.h, 9, r.x, r.y, overlay, true);
+	gfx_overlay_enable(0);
+}
+
 /* Custom Cai5* UTIL dispatcher supporting IDs up to 65535 across all 8 Cai5* games */
 static void cai5_stmt_util(void)
 {
@@ -4131,6 +4941,55 @@ static void cai5_stmt_util(void)
 	if (params.nr_params == 0)
 		return;
 	uint32_t no = vm_expr_param(&params, 0);
+	if (game->id == GAME_RAIMUIRO_SENKITAN && no == 14 && params.nr_params >= 2) {
+		if (vm_expr_param(&params, 1) == 0) {
+			senkitan_refresh_choice(senkitan_choice_rect);
+			gfx_overlay_enable(SENKITAN_CHOICE_OVERLAY);
+		} else {
+			gfx_overlay_disable(SENKITAN_CHOICE_OVERLAY);
+		}
+		return;
+	}
+	if (game->id == GAME_KAKYUUSEI2) {
+		switch (no) {
+		case 502:
+			kakyuusei2_present_message();
+			return;
+		case 503:
+			gfx_overlay_disable(0);
+			return;
+		}
+	}
+	if (game->id == GAME_RAIMUIRO_RYUUKITAN_X && no == 502) {
+		ryuukitan_show_message();
+		return;
+	}
+	if (game->id == GAME_RAIMUIRO_RYUUKITAN_X && no == 503) {
+		gfx_overlay_disable(0);
+		return;
+	}
+	if (game->id == GAME_RAIMUIRO_RYUUKITAN_X) {
+		switch (no) {
+		case 506:
+			gfx_overlay_disable(0);
+			return;
+		case 504:
+		case 505:
+		case 507:
+		case 508:
+		case 509:
+		case 510:
+			return;
+		}
+	}
+	if (game->id == GAME_RAIMUIRO_RYUUKITAN_X && no == 1102) {
+		ryuukitan_util_caption(&params);
+		return;
+	}
+	if (game->id == GAME_RAIMUIRO_RYUUKITAN_X && no == 1108) {
+		ryuukitan_util_title_menu(&params);
+		return;
+	}
 
 	/* Doukyuusei 2008 uses its exact game->util[] table */
 	if (game->id == GAME_DOUKYUUSEI_2008) {
@@ -4262,7 +5121,10 @@ static void cai5_stmt_util(void)
 		}
 		break;
 	case 3:
-		d2008_util_pattern_wipe(&params);
+		if (game->id == GAME_KAKYUUSEI2 || game->id == GAME_RAIMUIRO_RYUUKITAN_X)
+			mem_set_var32(25, SDL_GetTicks());
+		else
+			d2008_util_pattern_wipe(&params);
 		break;
 	case 23:
 		/* kakyuusei2 & raimuiro_ryuukitan_x crossfade step init (var16[5]) */
@@ -4498,7 +5360,7 @@ struct game game_doukyuusei_2008 = {
 		[27] = d2008_sys_ini,
 		[28] = cai5_sys_28,
 		[29] = d2008_sys_time,
-		[30] = cai5_sys_noop,
+		[30] = cai5_sys_map,
 		[31] = cai5_sys_noop,
 		[32] = cai5_sys_noop,
 		[33] = cai5_sys_speaker,
