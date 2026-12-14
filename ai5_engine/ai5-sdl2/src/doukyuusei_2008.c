@@ -3960,8 +3960,6 @@ static uint16_t d2008_saveload_dialog_run(bool is_load)
 			kb_active = false;
 			if (ptr_hit >= 0)
 				sel = ptr_hit;
-		} else if (ptr_hit >= 0 && input_down(INPUT_ACTIVATE)) {
-			sel = ptr_hit;
 		}
 		prev_mx = mx;
 		prev_my = my;
@@ -4096,6 +4094,8 @@ static uint16_t d2008_saveload_dialog_run(bool is_load)
 		if (lmb && !prev_lmb) {
 			_input_wait_until_up(INPUT_ACTIVATE);
 			lmb = false;
+			if (ptr_hit >= 0)
+				sel = ptr_hit;
 			int act = (ptr_hit >= 0) ? ptr_hit : (kb_active ? sel : -1);
 			if (act == 8) {
 				chosen = 0;
