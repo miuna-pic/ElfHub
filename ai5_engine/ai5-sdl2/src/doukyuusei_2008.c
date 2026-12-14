@@ -4124,6 +4124,24 @@ static void d2008_util_noop(struct param_list *params)
 }
 
 /* Custom Cai5* UTIL dispatcher supporting IDs up to 65535 across all 8 Cai5* games */
+enum {
+	HANATOHEBI_MESSAGE_SURFACE = 9,
+	HANATOHEBI_MESSAGE_OVERLAY = 2,
+	HANATOHEBI_MESSAGE_WIDTH = 640,
+	HANATOHEBI_MESSAGE_HEIGHT = 128,
+	HANATOHEBI_MESSAGE_Y = 344,
+};
+
+static void hanatohebi_show_message_window(void)
+{
+	gfx_copy_with_alpha(0, 0, HANATOHEBI_MESSAGE_WIDTH, HANATOHEBI_MESSAGE_HEIGHT,
+			HANATOHEBI_MESSAGE_SURFACE, 0, HANATOHEBI_MESSAGE_HEIGHT, HANATOHEBI_MESSAGE_SURFACE);
+	gfx_alpha_blit_to_rgba32(0, HANATOHEBI_MESSAGE_HEIGHT,
+			HANATOHEBI_MESSAGE_WIDTH, HANATOHEBI_MESSAGE_HEIGHT, HANATOHEBI_MESSAGE_SURFACE,
+			0, HANATOHEBI_MESSAGE_Y, gfx_get_overlay(HANATOHEBI_MESSAGE_OVERLAY), true);
+	gfx_overlay_enable(HANATOHEBI_MESSAGE_OVERLAY);
+}
+
 static void cai5_stmt_util(void)
 {
 	struct param_list params = {0};
@@ -4248,6 +4266,16 @@ static void cai5_stmt_util(void)
 	if (game && game->id == GAME_DATSUIJAN3 && dj3_handle_util(no, &params))
 		return;
 
+	if (game->id == GAME_HANATOHEBI) {
+		switch (no) {
+		case 502:
+			hanatohebi_show_message_window();
+			return;
+		case 503:
+			gfx_overlay_disable(HANATOHEBI_MESSAGE_OVERLAY);
+			return;
+		}
+	}
 	/* Shared Cai5* (kakyuusei2, hanatohebi, datsuijan3, raimuiro_senkitan, raimuiro_ryuukitan_x) */
 	switch (no) {
 	case 0:
@@ -4541,6 +4569,25 @@ struct game game_doukyuusei_2008 = {
 
 static struct game cai5_variant_game;
 
+static void hanatohebi_sys_graphics(struct param_list *params)
+{
+	if (vm_expr_param(params, 0) != 13) {
+		d2008_sys_graphics(params);
+		return;
+	}
+
+	int x1 = (int)vm_expr_param(params, 1);
+	int y1 = (int)vm_expr_param(params, 2);
+	int x2 = (int)vm_expr_param(params, 3);
+	int y2 = (int)vm_expr_param(params, 4);
+	unsigned dst = mem_get_sysvar16(mes_sysvar16_dst_surface);
+	gfx_alpha_fill(x1, y1, x2 - x1 + 1, y2 - y1 + 1, dst, 0);
+	if (dst == 1 && d2008_meswnd.mes_visible) {
+		d2008_meswnd.mes_dirty = true;
+		d2008_meswnd.overlay_dirty = true;
+	}
+}
+
 struct game *cai5_get_game(enum ai5_game_id id)
 {
 	if (id == GAME_DOUKYUUSEI_2008)
@@ -4591,6 +4638,7 @@ struct game *cai5_get_game(enum ai5_game_id id)
 		}
 		break;
 	case GAME_HANATOHEBI:
+		cai5_variant_game.sys[11] = hanatohebi_sys_graphics;
 		cai5_variant_game.var4_size = 0x2000;
 		cai5_variant_game.mem16_size = 0x4000;
 		break;
