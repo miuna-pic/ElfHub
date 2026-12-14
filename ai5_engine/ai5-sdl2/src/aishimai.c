@@ -142,7 +142,7 @@ _Static_assert(GFX_DIRECT_FORMAT == SDL_PIXELFORMAT_RGB24);
 /*
  * Get character index from table.
  */
-static int get_char_index(uint16_t ch, uint8_t *table, size_t table_max_bytes)
+static int get_char_index(uint16_t ch, const uint8_t *table, size_t table_max_bytes)
 {
 	if (!table || table_max_bytes < 2)
 		return -1;
@@ -2635,6 +2635,8 @@ struct game game_elle_koihime = {
 #define YUKINO_VAR32_OFF     (YUKINO_SYSVAR16_OFF + 24 * 2)         /* 0x10e8 */
 #define YUKINO_SYSVAR32_OFF  (YUKINO_VAR32_OFF + 26 * 4)            /* 0x1150 */
 #define YUKINO_HEAP_OFF      (YUKINO_SYSVAR32_OFF + 62 * 4)         /* 0x1248 */
+#define YUKINO_MASK_WIDTH   640
+#define YUKINO_MASK_HEIGHT  480
 _Static_assert(YUKINO_SYSVAR16_OFF == 0x10b8);
 _Static_assert(YUKINO_SYSVAR32_OFF == 0x1150);
 _Static_assert(YUKINO_HEAP_OFF == 0x1248);
@@ -2692,17 +2694,269 @@ static void yukinojou2_mem_init(void)
 	yukino_mem_init_common(0x190000u);
 }
 
+static uint8_t yukino_text_mask[YUKINO_MASK_HEIGHT][YUKINO_MASK_WIDTH];
+static uint8_t yukino_blend[16][256][256];
+static uint8_t yukino_text_font;
+static uint8_t *yukino_chs_exe;
+static const uint8_t *yukino_chs_font[3];
+static size_t yukino_chs_font_size[3];
+
+static void yukino_load_chs_font(void)
+{
+	char *path = path_get_icase("Ai5win_CHS.exe");
+	if (!path)
+		return;
+	size_t size;
+	uint8_t *exe = file_read(path, &size);
+	free(path);
+	if (!exe)
+		return;
+
+	// Ai5win_CHS.exe detours at 0x45a020 and 0x45a030 load TBL, MSK and FNT.
+	const uint32_t font_rva[] = { 0x694000, 0x394000, 0x94000 };
+	if (size < 64 || memcmp(exe, "MZ", 2))
+		goto invalid;
+	size_t pe = le_get32(exe, 0x3c);
+	if (pe > size || size - pe < 24 || memcmp(exe + pe, "PE\0\0", 4))
+		goto invalid;
+	unsigned count = le_get16(exe + pe, 6);
+	size_t sections = pe + 24;
+	unsigned optional_size = le_get16(exe + pe, 20);
+	if (optional_size > size - sections)
+		goto invalid;
+	sections += optional_size;
+	if (count > (size - sections) / 40)
+		goto invalid;
+	for (unsigned i = 0; i < count; i++) {
+		const uint8_t *section = exe + sections + i * 40;
+		size_t len = le_get32(section, 16);
+		size_t offset = le_get32(section, 20);
+		if (offset > size || len > size - offset)
+			goto invalid;
+		for (unsigned j = 0; j < ARRAY_SIZE(font_rva); j++) {
+			if (le_get32(section, 12) == font_rva[j] && len) {
+				yukino_chs_font[j] = exe + offset;
+				yukino_chs_font_size[j] = len;
+			}
+		}
+	}
+	if (yukino_chs_font[0] && yukino_chs_font[1] && yukino_chs_font[2]) {
+		yukino_chs_exe = exe;
+		return;
+	}
+invalid:
+	memset(yukino_chs_font, 0, sizeof(yukino_chs_font));
+	free(exe);
+}
+
 static void yukinojou_init(void)
 {
 	generic_24bit_init();
+	memset(yukino_text_mask, 0, sizeof(yukino_text_mask));
+	// 0x426560 adds rows 16*coverage and 255-16*coverage of the 0x4263d0 table.
+	for (unsigned coverage = 1; coverage < 16; coverage++) {
+		unsigned weight = coverage * 16;
+		for (unsigned ink = 0; ink < 256; ink++) {
+			for (unsigned base = 0; base < 256; base++) {
+				unsigned a = (weight + 1) * ink / 256;
+				unsigned b = (256 - weight) * base / 256;
+				yukino_blend[coverage][ink][base] = min(a + b, 255);
+			}
+		}
+	}
+	yukino_text_font = 0;
+	mem_set_sysvar32(mes_sysvar32_mask_color, 0xff00);
 	/* Load Ai5win_CHS.cpk SJIS->CN glyph remap table if CN patch is present */
 	if (ai5_encoding_get() != AI5_ENC_CP932) {
+		yukino_load_chs_font();
 		char *cpk = path_get_icase("Ai5win_CHS.cpk");
 		if (cpk) {
 			ai5_encoding_load_cpk_remap(cpk);
 			free(cpk);
 		}
 	}
+}
+
+static void yukinojou_fini(void)
+{
+	free(yukino_chs_exe);
+	yukino_chs_exe = NULL;
+	memset(yukino_chs_font, 0, sizeof(yukino_chs_font));
+	ai_shimai_fini();
+}
+
+static uint8_t *yukino_rgb_pixel(SDL_Surface *s, int x, int y)
+{
+	return (uint8_t *)s->pixels + (size_t)y * s->pitch + x * 3;
+}
+
+static void yukino_clear_text_mask(void)
+{
+	memset(yukino_text_mask[350], 0, sizeof(yukino_text_mask) - 350 * YUKINO_MASK_WIDTH);
+}
+
+static void yukino_util_17(struct param_list *params)
+{
+	yukino_clear_text_mask();
+}
+
+static void yukino_set_text_font(struct param_list *params)
+{
+	yukino_text_font = vm_expr_param(params, 1);
+}
+
+static void yukino_draw_masked_text(const char *text, bool half_width)
+{
+	unsigned surface = mem_get_sysvar16(mes_sysvar16_dst_surface);
+	if (surface != 9) {
+		vm_draw_text(text, 1);
+		return;
+	}
+
+	unsigned x = mem_get_sysvar16(mes_sysvar16_text_cursor_x);
+	unsigned y = mem_get_sysvar16(mes_sysvar16_text_cursor_y);
+	unsigned start_x = mem_get_sysvar16(mes_sysvar16_text_start_x);
+	unsigned end_x = mem_get_sysvar16(mes_sysvar16_text_end_x);
+	unsigned char_space = mem_get_sysvar16(mes_sysvar16_char_space);
+	unsigned line_space = mem_get_sysvar16(mes_sysvar16_line_space);
+	unsigned font = half_width ? 3 : yukino_text_font;
+	unsigned width = half_width ? 14 : 26;
+	unsigned height = 26;
+	unsigned table_var = font < 3 ? 8 + font * 3 : 5;
+	const uint8_t *data[3];
+	size_t size[3];
+	for (unsigned i = 0; i < ARRAY_SIZE(data); i++) {
+		if (yukino_chs_exe) {
+			data[i] = yukino_chs_font[i];
+			size[i] = yukino_chs_font_size[i];
+		} else {
+			uint32_t offset = mem_get_var32(table_var + i);
+			if (!offset || offset >= MEMORY_FILE_DATA_SIZE)
+				return;
+			data[i] = memory.file_data + offset;
+			size[i] = MEMORY_FILE_DATA_SIZE - offset;
+		}
+	}
+
+	if (*text && x == 32 && y == 366) {
+		gfx_fill(0, 342, YUKINO_MASK_WIDTH, YUKINO_MASK_HEIGHT - 342, surface, 0xff00);
+		yukino_clear_text_mask();
+	}
+	SDL_Surface *dst = gfx_lock_surface(surface);
+	for (const uint8_t *p = (const uint8_t *)text; *p && (half_width || p[1]);) {
+		uint16_t ch = half_width ? *p : le_get16(p, 0);
+		p += half_width ? 1 : 2;
+		int glyph = get_char_index(ch, data[0], size[0]);
+		size_t glyph_bytes = width * height;
+		if (glyph >= 0 && (size_t)glyph < size[1] / glyph_bytes
+				&& (size_t)glyph < size[2] / glyph_bytes) {
+			const uint8_t *color = data[2] + glyph * glyph_bytes;
+			const uint8_t *mask = data[1] + glyph * glyph_bytes;
+			for (unsigned row = 0; row < height && y + row < YUKINO_MASK_HEIGHT; row++) {
+				for (unsigned col = 0; col < width && x + col < YUKINO_MASK_WIDTH; col++) {
+					unsigned i = row * width + col;
+					if (color[i] || mask[i] == 16) {
+						uint8_t *px = yukino_rgb_pixel(dst, x + col, y + row);
+						px[0] = px[1] = px[2] = color[i];
+					}
+					if (mask[i])
+						yukino_text_mask[y + row][x + col] = mask[i];
+				}
+			}
+		}
+		x += half_width ? char_space / 2 : char_space;
+		if (x + char_space > end_x) {
+			x = start_x;
+			y += line_space;
+		}
+	}
+	gfx_unlock_surface(dst);
+	gfx_whole_surface_dirty(surface);
+	mem_set_sysvar16(mes_sysvar16_text_cursor_x, x);
+	mem_set_sysvar16(mes_sysvar16_text_cursor_y, y);
+}
+
+static void yukino_draw_text_zen(const char *text)
+{
+	yukino_draw_masked_text(text, false);
+}
+
+static void yukino_draw_text_han(const char *text)
+{
+	yukino_draw_masked_text(text, true);
+}
+
+static bool yukino_rect_fits(SDL_Surface *s, int x, int y, int w, int h)
+{
+	return x >= 0 && y >= 0 && w <= s->w - x && h <= s->h - y;
+}
+
+static void yukino_util_59(struct param_list *params)
+{
+	if (params->nr_params < 12)
+		return;
+	int fg_x = (uint16_t)vm_expr_param(params, 1);
+	int fg_y = (uint16_t)vm_expr_param(params, 2);
+	int w = (uint16_t)vm_expr_param(params, 3) - fg_x + 1;
+	int h = (uint16_t)vm_expr_param(params, 4) - fg_y + 1;
+	unsigned fg_i = vm_expr_param(params, 5);
+	int dst_x = (uint16_t)vm_expr_param(params, 6);
+	int dst_y = (uint16_t)vm_expr_param(params, 7);
+	unsigned dst_i = vm_expr_param(params, 8);
+	int bg_x = (uint16_t)vm_expr_param(params, 9);
+	int bg_y = (uint16_t)vm_expr_param(params, 10);
+	unsigned bg_i = vm_expr_param(params, 11);
+	if (fg_i >= GFX_NR_SURFACES || dst_i >= GFX_NR_SURFACES || bg_i >= GFX_NR_SURFACES
+			|| !gfx.surface[fg_i].s || !gfx.surface[dst_i].s || !gfx.surface[bg_i].s)
+		return;
+	SDL_Surface *fg = gfx_get_surface(fg_i);
+	SDL_Surface *dst = gfx_get_surface(dst_i);
+	SDL_Surface *bg = gfx_get_surface(bg_i);
+	if (w <= 0 || h <= 0
+			|| w > YUKINO_MASK_WIDTH - fg_x || h > YUKINO_MASK_HEIGHT - fg_y
+			|| !yukino_rect_fits(fg, fg_x, fg_y, w, h)
+			|| !yukino_rect_fits(dst, dst_x, dst_y, w, h)
+			|| !yukino_rect_fits(bg, bg_x, bg_y, w, h))
+		return;
+
+	SDL_Color key = gfx_decode_rgb(mem_get_sysvar32(mes_sysvar32_mask_color));
+	gfx_lock_surface(fg_i);
+	if (dst != fg)
+		gfx_lock_surface(dst_i);
+	if (bg != dst && bg != fg)
+		gfx_lock_surface(bg_i);
+	for (int row = 0; row < h; row++) {
+		const uint8_t *mask = yukino_text_mask[fg_y + row] + fg_x;
+		const uint8_t *ink = yukino_rgb_pixel(fg, fg_x, fg_y + row);
+		const uint8_t *base = yukino_rgb_pixel(bg, bg_x, bg_y + row);
+		uint8_t *out = yukino_rgb_pixel(dst, dst_x, dst_y + row);
+		for (int col = 0; col < w; col++, ink += 3, base += 3, out += 3) {
+			unsigned coverage = mask[col];
+			if (!coverage)
+				continue;
+			if (coverage > 16)
+				continue;
+			if (coverage != 16)
+				memmove(out, base, 3);
+			bool keyed = ink[0] == key.r && ink[1] == key.g && ink[2] == key.b;
+			if (coverage == 16) {
+				if (!keyed)
+					memmove(out, ink, 3);
+				continue;
+			}
+			// The original BGR24 loop uses the first (blue) ink byte
+			// for all three lookups; each channel uses its own base.
+			unsigned intensity = keyed ? 0 : ink[2];
+			for (int c = 0; c < 3; c++)
+				out[c] = yukino_blend[coverage][intensity][out[c]];
+		}
+	}
+	if (bg != dst && bg != fg)
+		gfx_unlock_surface(bg);
+	if (dst != fg)
+		gfx_unlock_surface(dst);
+	gfx_unlock_surface(fg);
+	gfx_dirty(dst_i, dst_x, dst_y, w, h);
 }
 
 static void yukino_savedata(struct param_list *params)
@@ -3081,7 +3335,9 @@ struct game game_yukinojou = {
 	.mem_init = yukinojou_mem_init,
 	.mem_restore = yukino_mem_restore,
 	.init = yukinojou_init,
-	.fini = ai_shimai_fini,
+	.fini = yukinojou_fini,
+	.draw_text_zen = yukino_draw_text_zen,
+	.draw_text_han = yukino_draw_text_han,
 	.vm = VM_AI5,
 	.expr_op = { DEFAULT_EXPR_OP },
 	.stmt_op = { DEFAULT_STMT_OP },
@@ -3118,6 +3374,8 @@ struct game game_yukinojou = {
 		[3]   = yukino_util_3,
 		[4]   = util_noop,
 		[5]   = util_noop,
+		[17]  = yukino_util_17,
+		[19]  = yukino_set_text_font,
 		[27]  = yukino_util_27,
 		[28]  = util_noop,
 		[33]  = util_noop,
@@ -3127,6 +3385,7 @@ struct game game_yukinojou = {
 		[43]  = util_noop,
 		[50]  = util_noop,
 		[53]  = util_noop,
+		[59]  = yukino_util_59,
 		[80]  = yukino_util_80,
 		[81]  = yukino_util_81,
 		[84]  = yukino_util_84,
