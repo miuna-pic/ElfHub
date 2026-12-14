@@ -4454,6 +4454,8 @@ static void dk4_draw_message(SDL_Surface *overlay, const uint8_t *text, size_t s
 			const uint8_t *end = memchr(text + i, 0, size - i);
 			if (!end)
 				goto done;
+			if (!d2008_capture_text && !(mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_STRLEN))
+				texthook_push((const char *)text + i);
 			while (text + i < end) {
 				const char *p = (const char *)text + i;
 				int ch = 0;
