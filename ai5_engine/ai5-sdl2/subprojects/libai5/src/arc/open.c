@@ -1182,6 +1182,11 @@ static bool data_decompress(struct archive_data *file)
 				WARNING("Unknown AWD file type: %u", file->meta.type);
 			return true;
 		}
+	} else if (file->archive->flags & ARCHIVE_DK4_DATA) {
+		const char *ext = file_extension(file->name);
+		if (!ext || strcasecmp(ext, "3dm"))
+			return true;
+		data = lzss_decompress(file->data, file->raw_size, &data_size);
 	} else if (file->archive->flags & ARCHIVE_RAW) {
 		return true;
 	} else if (game_is_aiwin()) {
