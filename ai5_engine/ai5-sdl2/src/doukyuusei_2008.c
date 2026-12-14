@@ -16,6 +16,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,7 @@
 #include "audio.h"
 #include "cursor.h"
 #include "datsuijan3.h"
+#include "dk4_scene.h"
 #include "game.h"
 #include "gfx_private.h"
 #include "input.h"
@@ -408,8 +410,39 @@ static void d2008_mem_init(void)
 	d2008_mem_restore();
 }
 
+static unsigned dk4_background_surface;
+static struct dk4_scene dk4_scene;
+static SDL_Rect dk4_viewport;
+static bool dk4_scene_visible;
+static float dk4_scene_alpha_cut;
+enum { DK4_LOADING_OVERLAY = 1, DK4_SCENE_OVERLAY = 2, DK4_MESSAGE_OVERLAY = 3 };
+static char dk4_speaker[VM_TXT_BUF_SIZE];
+
+static void dk4_present_scene(void);
+
+static void dk4_hide_scene(void)
+{
+	dk4_viewport = (SDL_Rect){0};
+	dk4_scene_visible = false;
+	dk4_scene_alpha_cut = 0.0f;
+	gfx_overlay_disable(DK4_SCENE_OVERLAY);
+}
+
+static void dk4_unload_scene(void)
+{
+	dk4_scene_free(&dk4_scene);
+	dk4_hide_scene();
+}
+
+static void dk4_close_message(void)
+{
+	dk4_speaker[0] = '\0';
+	gfx_overlay_disable(DK4_MESSAGE_OVERLAY);
+}
+
 static void d2008_init(void)
 {
+	dk4_background_surface = 0;
 	memset(d2008_args, 0, sizeof(d2008_args));
 	memset(d2008_subs, 0, sizeof(d2008_subs));
 	memset(d2008_menu_groups, 0, sizeof(d2008_menu_groups));
@@ -469,6 +502,11 @@ static void d2008_init(void)
 
 static void d2008_fini(void)
 {
+	if (game && game->id == GAME_DRAGON_KNIGHT4) {
+		dk4_unload_scene();
+		dk4_close_message();
+		gfx_overlay_disable(DK4_LOADING_OVERLAY);
+	}
 	if (game && game->id == GAME_DATSUIJAN3) {
 		dj3_fini();
 	}
@@ -484,6 +522,8 @@ static void d2008_fini(void)
 static void d2008_update(void)
 {
 	d2008_anim_tick();
+	if (dk4_scene_alpha_cut > 0.0f)
+		dk4_present_scene();
 	if (d2008_meswnd.overlay_dirty) {
 		d2008_meswnd_refresh_overlay();
 	}
@@ -1540,6 +1580,11 @@ void d2008_reset_scene_state_for_jump(void)
 {
 	d2008_anim_halt_all();
 	vm_reset_transient_state_for_load();
+	if (game && game->id == GAME_DRAGON_KNIGHT4) {
+		dk4_unload_scene();
+		dk4_close_message();
+		gfx_overlay_disable(DK4_LOADING_OVERLAY);
+	}
 	/* Clear script-local subs/menus pointing into memory.file_data while preserving resident LIBLARY.LIB */
 	for (unsigned i = 0; i < D2008_MAX_SUBS; i++) {
 		if (d2008_subs[i].code == memory.file_data) {
@@ -1972,6 +2017,8 @@ static void d2008_sys_load_image(struct param_list *params)
 	}
 
 	gfx_draw_cg_at(dst_i, cg, dx, dy);
+	if (game->id == GAME_DRAGON_KNIGHT4 && dst_i < GFX_NR_SURFACES)
+		dk4_background_surface = dst_i;
 	mem_set_sysvar16(mes_sysvar16_cg_x, (uint16_t)dx);
 	mem_set_sysvar16(mes_sysvar16_cg_y, (uint16_t)dy);
 	mem_set_sysvar16(mes_sysvar16_cg_w, (uint16_t)cg->metrics.w);
@@ -1979,13 +2026,10 @@ static void d2008_sys_load_image(struct param_list *params)
 	cg_free(cg);
 }
 
-static void d2008_run_crossfade(unsigned step_val)
+static void d2008_crossfade_from(unsigned staging, unsigned step_val)
 {
 	int vw = (int)cai5_view_w();
 	int vh = (int)cai5_view_h();
-	unsigned staging = mem_get_sysvar16(23);
-	if (staging == 0 || staging >= GFX_NR_SURFACES)
-		staging = cai5_staging_surf();
 	unsigned backup = cai5_backup_surf();
 	// Snapshot surface 0 -> backup, then blend backup -> staging onto surface 0
 	gfx_copy(0, 0, vw, vh, 0, 0, 0, backup);
@@ -2004,6 +2048,14 @@ static void d2008_run_crossfade(unsigned step_val)
 	}
 	gfx_copy(0, 0, vw, vh, staging, 0, 0, 0);
 	gfx_update();
+}
+
+static void d2008_run_crossfade(unsigned step_val)
+{
+	unsigned staging = mem_get_sysvar16(23);
+	if (staging == 0 || staging >= GFX_NR_SURFACES)
+		staging = cai5_staging_surf();
+	d2008_crossfade_from(staging, step_val);
 }
 
 static void d2008_sys_display(struct param_list *params)
@@ -2735,6 +2787,8 @@ static void cai5_sys_speaker(struct param_list *params)
 	/* dragon_knight4 SYS[33]("［エト］"): speaker name plate */
 	if (params->nr_params > 0 && params->params[0].type == MES_PARAM_STRING) {
 		const char *s = vm_string_param(params, 0);
+		if (game->id == GAME_DRAGON_KNIGHT4)
+			snprintf(dk4_speaker, sizeof(dk4_speaker), "%s", s ? s : "");
 		if (s && s[0])
 			texthook_push(s);
 	}
@@ -4361,6 +4415,376 @@ static unsigned dk4_title_menu(unsigned mode)
 	return result;
 }
 
+static void dk4_draw_message(SDL_Surface *overlay, const uint8_t *text, size_t size)
+{
+	const SDL_Rect body = {56, 360, 700, 144};
+	const SDL_Rect name = {0, 218, 295, 123};
+	struct cg *cg = asset_cg_load("mes_p01.mmo");
+	if (!cg)
+		return;
+	SDL_Surface *art = cg->palette ? NULL : SDL_CreateRGBSurfaceWithFormatFrom(
+			cg->pixels, cg->metrics.w, cg->metrics.h, 32, cg->metrics.w * 4,
+			SDL_PIXELFORMAT_RGBA32);
+	if (!art) {
+		cg_free(cg);
+		return;
+	}
+	SDL_SetSurfaceBlendMode(art, SDL_BLENDMODE_NONE);
+	SDL_FillRect(overlay, NULL, 0);
+	SDL_Rect box = {50, 436, body.w, body.h};
+	SDL_BlitSurface(art, &body, overlay, &box);
+	if (dk4_speaker[0]) {
+		SDL_Rect plate = {45, 345, name.w, name.h};
+		SDL_BlitSurface(art, &name, overlay, &plate);
+	}
+	SDL_FreeSurface(art);
+	cg_free(cg);
+
+	uint32_t bg, fg;
+	gfx_text_get_colors(&bg, &fg);
+	unsigned font_size = gfx.text.size;
+	unsigned weight = mem_get_sysvar16(mes_sysvar16_font_weight);
+	gfx_text_set_size(20, weight);
+	gfx_text_set_colors(0, 0xffffff);
+	int x = 76, y = 457;
+	for (size_t i = 0; i < size;) {
+		switch (text[i++]) {
+		case 0x01:
+		case 0x02: {
+			const uint8_t *end = memchr(text + i, 0, size - i);
+			if (!end)
+				goto done;
+			if (!d2008_capture_text && !(mem_get_sysvar16(mes_sysvar16_flags) & D2008_FLAG_STRLEN))
+				texthook_push((const char *)text + i);
+			while (text + i < end) {
+				const char *p = (const char *)text + i;
+				int ch = 0;
+				int step = SJIS_2BYTE(*p) ? 20 : 10;
+				if (step == 20 && end - (text + i) < 2)
+					break;
+				if (x + step > 724) {
+					x = 76;
+					y += 25;
+				}
+				i = sjis_char2unicode(p, &ch) - (const char *)text;
+				if (ch > 0 && ch != ' ' && ch != 0x3000)
+					_gfx_text_draw_glyph(overlay, x, y, ch);
+				x += step;
+			}
+			i = end - text + 1;
+			break;
+		}
+		case 0x13:
+			if (i >= size)
+				goto done;
+			i++;
+			x = 76;
+			y += 25;
+			break;
+		default:
+			goto done;
+		}
+	}
+done:
+	gfx_text_set_size(16, weight);
+	SDL_Color white = {255, 255, 255, 255}, black = {0, 0, 0, 255};
+	draw_encoded_on_rgba32(overlay, 105, 415, dk4_speaker, white, black);
+	gfx_text_set_size(font_size, weight);
+	gfx_text_set_colors(bg, fg);
+	gfx_overlay_enable(DK4_MESSAGE_OVERLAY);
+}
+
+static void dk4_util_message(struct param_list *params)
+{
+	unsigned op = vm_expr_param(params, 1);
+	switch (op) {
+	case 0:
+		dk4_close_message();
+		break;
+	case 2:
+		gfx_overlay_disable(DK4_MESSAGE_OVERLAY);
+		break;
+	case 3: {
+		if (params->nr_params < 5 || !dk4_scene_visible)
+			return;
+		size_t size;
+		const uint8_t *message = vm_mes_read_absolute(vm_expr_param(params, 4), &size);
+		if (!message || size < 5)
+			return;
+		uint32_t length = le_get32(message, 0);
+		if (length < 5 || length >= size || (message[4] != 1 && message[4] != 2))
+			return;
+		dk4_draw_message(gfx_get_overlay(DK4_MESSAGE_OVERLAY), message + 4, length - 4);
+		gfx_update();
+		while (input_down(INPUT_ACTIVATE) && !vm_restart_requested()) {
+			vm_peek();
+			vm_delay(16);
+		}
+		while (!input_down(INPUT_ACTIVATE) && !input_down(INPUT_CTRL)
+				&& !vm_restart_requested()) {
+			vm_peek();
+			vm_delay(16);
+		}
+		break;
+	}
+	}
+}
+
+static void dk4_util_loading(struct param_list *params)
+{
+	switch (vm_expr_param(params, 1)) {
+	case 0: {
+		struct cg *cg = asset_cg_load("nowloading02.mmo");
+		if (!cg)
+			return;
+		SDL_Surface *art = cg->palette ? NULL : SDL_CreateRGBSurfaceWithFormatFrom(
+				cg->pixels, cg->metrics.w, cg->metrics.h, 32, cg->metrics.w * 4,
+				SDL_PIXELFORMAT_RGBA32);
+		if (art) {
+			SDL_Surface *overlay = gfx_get_overlay(DK4_LOADING_OVERLAY);
+			SDL_FillRect(overlay, NULL, 0);
+			SDL_Rect dst = {cg->metrics.x, cg->metrics.y, 0, 0};
+			SDL_SetSurfaceBlendMode(art, SDL_BLENDMODE_NONE);
+			SDL_BlitSurface(art, NULL, overlay, &dst);
+			SDL_FreeSurface(art);
+			gfx_overlay_enable(DK4_LOADING_OVERLAY);
+		}
+		cg_free(cg);
+		break;
+	}
+	case 1:
+		gfx_overlay_disable(DK4_LOADING_OVERLAY);
+		break;
+	default:
+		return;
+	}
+	gfx_update();
+}
+
+static bool dk4_render_scene(float *depth, uint16_t *selection)
+{
+	if (!dk4_scene_visible || !dk4_scene.mesh_count ||
+			dk4_viewport.w <= 0 || dk4_viewport.h <= 0)
+		return false;
+	SDL_Surface *overlay = gfx_get_overlay(DK4_SCENE_OVERLAY);
+	SDL_Surface *frame = SDL_CreateRGBSurfaceWithFormat(0, dk4_viewport.w,
+			dk4_viewport.h, 32, SDL_PIXELFORMAT_RGBA32);
+	if (!frame)
+		return false;
+	size_t count = (size_t)frame->w * frame->h;
+	float *scratch = depth ? NULL : xmalloc(count * sizeof(*scratch));
+	struct cg target = {.metrics = {.w = frame->w, .h = frame->h}, .pixels = frame->pixels};
+	dk4_scene_alpha_cut = fmaxf(0.0f, dk4_scene_alpha_cut - 0.04f);
+	unsigned alpha_cut = (unsigned)(dk4_scene_alpha_cut * 255.0f);
+	dk4_scene_render(&dk4_scene, &target, depth ? depth : scratch, selection, alpha_cut);
+	free(scratch);
+	SDL_SetSurfaceBlendMode(frame, SDL_BLENDMODE_NONE);
+	SDL_FillRect(overlay, NULL, 0);
+	SDL_Rect dst = dk4_viewport;
+	SDL_BlitSurface(frame, NULL, overlay, &dst);
+	SDL_FreeSurface(frame);
+	gfx_overlay_enable(DK4_SCENE_OVERLAY);
+	gfx_update();
+	return true;
+}
+
+static void dk4_present_scene(void)
+{
+	dk4_render_scene(NULL, NULL);
+}
+
+static uint16_t dk4_scene_selection(const float *depth, const uint16_t *selection)
+{
+	unsigned sx, sy;
+	cursor_get_pos(&sx, &sy);
+	int px = (int)sx - dk4_viewport.x, py = (int)sy - dk4_viewport.y;
+	if (px < 0 || py < 0 || px >= dk4_viewport.w || py >= dk4_viewport.h)
+		return UINT16_MAX;
+	size_t i = (size_t)py * dk4_viewport.w + px;
+	if (selection[i] != UINT16_MAX)
+		return selection[i];
+
+	float x, z;
+	if (!dk4_scene_unproject(&dk4_scene, dk4_viewport.w, dk4_viewport.h, px, py, depth[i], &x, &z))
+		return UINT16_MAX;
+	return dk4_map_pick(&dk4_scene.map, x, z);
+}
+
+static uint16_t dk4_run_scene(void)
+{
+	if (!dk4_scene.mesh_count || dk4_viewport.w <= 0 || dk4_viewport.h <= 0)
+		return UINT16_MAX;
+
+	dk4_scene_visible = true;
+	size_t count = (size_t)dk4_viewport.w * dk4_viewport.h;
+	float *depth = xmalloc(count * sizeof(*depth));
+	uint16_t *selection = xmalloc(count * sizeof(*selection));
+	bool redraw = true, activate_was_down = true;
+	uint16_t result = UINT16_MAX;
+	while (!vm_restart_requested()) {
+		if (redraw || dk4_scene_alpha_cut > 0.0f) {
+			if (!dk4_render_scene(depth, selection))
+				break;
+			redraw = false;
+		}
+		vm_peek();
+		if (vm_restart_requested())
+			break;
+		bool activate = input_down(INPUT_ACTIVATE);
+		if (activate && !activate_was_down) {
+			result = dk4_scene_selection(depth, selection);
+			if (result != UINT16_MAX)
+				break;
+		}
+		activate_was_down = activate;
+
+		int turn = (int)input_down(INPUT_RIGHT) - (int)input_down(INPUT_LEFT);
+		int move = (int)input_down(INPUT_UP) - (int)input_down(INPUT_DOWN);
+		if (turn) {
+			dk4_scene.yaw = fmodf(dk4_scene.yaw + 2.0f * turn, 360.0f);
+			redraw = true;
+		}
+		if (move) {
+			float yaw = dk4_scene.yaw * (float)(M_PI / 180.0);
+			float x = dk4_scene.x + sinf(yaw) * (0.12f * move);
+			float z = dk4_scene.z + cosf(yaw) * (0.12f * move);
+			if (dk4_map_can_walk(&dk4_scene.map, dk4_scene.x, dk4_scene.z, x, z)) {
+				dk4_scene.x = x;
+				dk4_scene.z = z;
+				redraw = true;
+			}
+		}
+		vm_delay(16);
+	}
+	free(selection);
+	free(depth);
+	return result;
+}
+
+static float dk4_world_coord(struct param_list *params, unsigned index)
+{
+	return (int32_t)vm_expr_param(params, index) * 0.1f + 0.05f;
+}
+
+static void dk4_util_scene(struct param_list *params)
+{
+	unsigned op = vm_expr_param(params, 1);
+	if (op == 0) {
+		/* The original scene loader's return value is not a VM result. */
+		const char *map = vm_string_param(params, 2);
+		const char *model = vm_string_param(params, 3);
+		if (!dk4_scene_load(&dk4_scene, map, model))
+			WARNING("DK4: could not load scene \"%s\" with model \"%s\"", map, model);
+		else {
+			dk4_hide_scene();
+			dk4_scene_visible = true;
+		}
+		return;
+	}
+	if (op == 1) {
+		uint16_t result = dk4_run_scene();
+		if (!vm_restart_requested())
+			mem_set_var16(21, result);
+		return;
+	}
+	if (op == 2) {
+		dk4_unload_scene();
+		return;
+	}
+	if (!dk4_scene.mesh_count)
+		return;
+	switch (op) {
+	case 3:
+		dk4_scene.x = dk4_world_coord(params, 2);
+		dk4_scene.z = dk4_world_coord(params, 3);
+		dk4_present_scene();
+		break;
+	case 5: {
+		struct dk4_map_object *actor = dk4_scene_actor(&dk4_scene, vm_expr_param(params, 2));
+		if (actor) {
+			actor->hidden = vm_expr_param(params, 3) != 1;
+			dk4_present_scene();
+		}
+		break;
+	}
+	case 7: {
+		struct dk4_map_object *actor = dk4_scene_actor(&dk4_scene, vm_expr_param(params, 2));
+		if (actor) {
+			actor->x = dk4_world_coord(params, 3);
+			actor->y = (int32_t)vm_expr_param(params, 4) * 0.1f;
+			actor->z = dk4_world_coord(params, 5);
+			dk4_present_scene();
+		}
+		break;
+	}
+	case 18:
+		switch (vm_expr_param(params, 2)) {
+		case 0:
+			dk4_scene_visible = false;
+			dk4_scene_alpha_cut = 0.0f;
+			gfx_overlay_disable(DK4_SCENE_OVERLAY);
+			break;
+		case 1:
+			dk4_scene_visible = true;
+			dk4_scene_alpha_cut = 0.0f;
+			dk4_present_scene();
+			break;
+		}
+		break;
+	case 23:
+		dk4_scene_visible = true;
+		dk4_scene_alpha_cut = 1.0f;
+		dk4_present_scene();
+		break;
+	case 34: {
+		const char *model = vm_string_param(params, 2);
+		if (!dk4_scene_register_object_model(&dk4_scene, model))
+			WARNING("DK4: could not register object model \"%s\"", model);
+		break;
+	}
+	case 100:
+	case 104:
+		dk4_scene.x = dk4_world_coord(params, 2);
+		dk4_scene.z = dk4_world_coord(params, 3);
+		if (op != 100) {
+			dk4_scene.pitch = (int32_t)vm_expr_param(params, 4);
+			dk4_scene.yaw = -(float)(int32_t)vm_expr_param(params, 5);
+		}
+		dk4_present_scene();
+		break;
+	case 105:
+		dk4_scene.x = dk4_world_coord(params, 2);
+		dk4_scene.z = dk4_world_coord(params, 3);
+		dk4_scene.pitch = (int32_t)vm_expr_param(params, 4);
+		dk4_scene.yaw = -(float)(int32_t)vm_expr_param(params, 6);
+		dk4_present_scene();
+		break;
+	case 102:
+		dk4_scene.pitch = (float)(int32_t)vm_expr_param(params, 2)
+				* (vm_expr_param(params, 3) == 1 ? 1.0f : -1.0f);
+		dk4_scene.yaw = (float)(int32_t)vm_expr_param(params, 4)
+				* (vm_expr_param(params, 5) == 1 ? -1.0f : 1.0f);
+		dk4_present_scene();
+		break;
+	case 109: {
+		SDL_Rect rect = { (int)vm_expr_param(params, 2), (int)vm_expr_param(params, 3),
+			(int)vm_expr_param(params, 4), (int)vm_expr_param(params, 5) };
+		if (rect.x >= 0 && rect.y >= 0 && rect.w > 0 && rect.h > 0
+				&& rect.x <= gfx_view.w && rect.y <= gfx_view.h
+				&& rect.w <= gfx_view.w - rect.x && rect.h <= gfx_view.h - rect.y) {
+			dk4_viewport = rect;
+			dk4_present_scene();
+		}
+		break;
+	}
+	case 115:
+		dk4_present_scene();
+		break;
+	default:
+		break;
+	}
+}
+
 static void cai5_stmt_util(void)
 {
 	struct param_list params = {0};
@@ -4454,13 +4878,17 @@ static void cai5_stmt_util(void)
 			}
 			return;
 		}
+		case 26:
+			dk4_util_loading(&params);
+			return;
 		case 200:
 		case 201:
 		case 202:
 		case 203:
 		case 204:
 		case 205:
-			d2008_run_crossfade(32);
+			if (dk4_background_surface != 0)
+				d2008_crossfade_from(dk4_background_surface, 32);
 			return;
 		case 31:
 			if (params.nr_params >= 3 && vm_expr_param(&params, 1) == 1) {
@@ -4471,13 +4899,21 @@ static void cai5_stmt_util(void)
 			return;
 		case 400:
 			return;
+		case 11000:
+			dk4_util_scene(&params);
+			return;
 		case 10:
+			dk4_util_message(&params);
+			return;
 		case 11:
+			if (params.nr_params > 1 && params.params[1].type == MES_PARAM_STRING
+					&& !strcmp(vm_string_param(&params, 1), "$ff"))
+				dk4_close_message();
+			return;
 		case 13:
 		case 32:
 		case 41:
 		case 10000:
-		case 11000:
 			mem_set_var16(18, 0);
 			mem_set_var32(18, 0);
 			return;
