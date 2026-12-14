@@ -2805,6 +2805,18 @@ static void yukino_set_text_font(struct param_list *params)
 	yukino_text_font = vm_expr_param(params, 1);
 }
 
+static void yukino_check_input(struct param_list *params)
+{
+	static const enum input_event_type keys[] = {
+		INPUT_ACTIVATE, INPUT_CANCEL, INPUT_UP, INPUT_DOWN, INPUT_LEFT, INPUT_RIGHT,
+		INPUT_SHIFT, INPUT_CTRL, INPUT_SPACE, INPUT_BACKSPACE, INPUT_PAGE_UP, INPUT_PAGE_DOWN,
+	};
+	unsigned input = vm_expr_param(params, 0);
+	uint32_t expected = vm_expr_param(params, 1);
+	bool down = input < ARRAY_SIZE(keys) && input_down(keys[input]);
+	mem_set_var32(18, down == expected);
+}
+
 static void yukino_draw_masked_text(const char *text, bool half_width)
 {
 	unsigned surface = mem_get_sysvar16(mes_sysvar16_dst_surface);
@@ -3360,7 +3372,7 @@ struct game game_yukinojou = {
 		[15] = sys_menu_get_no,
 		[16] = ai_shimai_get_time,
 		[17] = util_noop,
-		[18] = sys_check_input,
+		[18] = yukino_check_input,
 		[19] = ai_shimai_backlog,
 		[20] = util_noop,
 		[21] = yukino_sys21,
