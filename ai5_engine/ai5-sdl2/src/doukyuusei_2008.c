@@ -4291,7 +4291,7 @@ static unsigned dk4_title_menu(unsigned mode)
 
 	int sel = -1, drawn = -2;
 	unsigned prev_mx = ~0u, prev_my = ~0u;
-	bool prev_up = false, prev_down = false;
+	bool prev_up = false, prev_down = false, key_nav = false;
 	unsigned result = 0;
 	while (!vm_restart_requested()) {
 		vm_peek();
@@ -4309,6 +4309,7 @@ static unsigned dk4_title_menu(unsigned mode)
 				sel = hit;
 			prev_mx = mx;
 			prev_my = my;
+			key_nav = false;
 		}
 		bool up = input_down(INPUT_UP), down = input_down(INPUT_DOWN);
 		if ((up && !prev_up) || (down && !prev_down)) {
@@ -4320,6 +4321,7 @@ static unsigned dk4_title_menu(unsigned mode)
 					break;
 			}
 			sel = i;
+			key_nav = true;
 		}
 		prev_up = up;
 		prev_down = down;
@@ -4338,7 +4340,7 @@ static unsigned dk4_title_menu(unsigned mode)
 		}
 
 		if (input_down(INPUT_ACTIVATE)) {
-			int pick = hit >= 0 ? hit : sel;
+			int pick = key_nav ? sel : hit;
 			_input_wait_until_up(INPUT_ACTIVATE);
 			if (pick >= 0 && dk4_title_item_enabled(&items[pick])) {
 				result = pick + 1;
